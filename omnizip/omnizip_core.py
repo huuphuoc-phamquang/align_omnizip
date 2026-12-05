@@ -1,7 +1,26 @@
+import os
+import re
 import torch
 from typing import Dict, List, Tuple, Optional
 
 from .av_malign import AV_Aligner
+
+# Redundancy analysis: (dump_dir, method, qid, video), set per sample by kaggle_eval/svb_eval.py ("dump_dir" in config)
+DUMP = None
+
+
+def _dump(video_feature, video_mask, P):
+    d, method, q, video = DUMP
+    safe = lambda s: re.sub(r"[^\w.-]", "_", str(s))
+    os.makedirs(os.path.join(d, method), exist_ok=True)
+    torch.save({"mask": video_mask.cpu(), "P": P, "video": video}, os.path.join(d, method, f"{safe(q)}.pt"))
+    # Input video tokens are the same for every method, so they are saved once per video
+    fp = os.path.join(d, "feat", f"{safe(video)}.pt")
+    if not os.path.exists(fp):
+        os.makedirs(os.path.dirname(fp), exist_ok=True)
+        tmp = f"{fp}.{os.getpid()}.tmp"  # methods run in parallel on other GPUs; replace is atomic
+        torch.save(video_feature.detach().cpu(), tmp)
+        os.replace(tmp, fp)
 
 def omnizip_audio_attn(
     audio_feature: torch.Tensor,
@@ -373,6 +392,10 @@ def omnizip(
         video_group_masks.append(group_mask)
 
     video_mask = torch.cat(video_group_masks, dim=0) if video_group_masks else torch.ones(0, dtype=torch.bool, device=device)
+
+    if DUMP:
+        _dump(video_feature, video_mask, video_token_per_frame)
+
     global_mask = torch.ones(flat_embeds.size(0), dtype=torch.bool, device=device)
 
     assert video_mask.shape[0] == video_indices.shape[0]

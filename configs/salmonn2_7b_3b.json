@@ -1,0 +1,29 @@
+{
+  "model_id": "Qwen/Qwen2.5-Omni-7B",
+  "code_root": "/mnt/hdd2/trung/projects/new_users/Phuoc/align_omnizip",
+  "data_json": "/mnt/hdd2/trung/projects/new_users/Phuoc/data/salmonn2/salmonn2_test_100.json",
+  "video_dir": "/mnt/hdd2/trung/projects/new_users/Phuoc/data/salmonn2",
+  "results_dir": "/mnt/hdd2/trung/projects/new_users/Phuoc/align_omnizip/results/salmonn2_omni7B_3B",
+  "result_roots": [
+    "/mnt/hdd2/trung/projects/new_users/Phuoc/align_omnizip/results/salmonn2_omni7B_3B"
+  ],
+  "methods": {
+    "omnizip_ours_7b_25": {"wrapper": "omnizip", "video_compressor": "av_aligner", "rho_audio": 0.8, "rho_video": 0.75, "g": 3, "contextual_ratio": 0.05},
+    "omnizip_ours_3b_35": {"wrapper": "omnizip", "model_id": "Qwen/Qwen2.5-Omni-3B", "video_compressor": "av_aligner", "rho_audio": 0.4, "rho_video": 0.7, "g": 3, "contextual_ratio": 0.05},
+    "omnizip_ours_3b_25": {"wrapper": "omnizip", "model_id": "Qwen/Qwen2.5-Omni-3B", "video_compressor": "av_aligner", "rho_audio": 0.8, "rho_video": 0.75, "g": 3, "contextual_ratio": 0.05}
+  },
+  "mini_test_num": null,
+  "run_tag": "salmonn2_100_3b_7b",
+  "max_frames": 600,
+  "fps": 2.0,
+  "video_max_pixels": 100352,
+  "max_new_tokens": 1024,
+  "dtype": "bfloat16",
+  "attn_implementation": "sdpa",
+  "seed": 0,
+  "video_reader": "decord",
+  "fix_lm_head": true,
+  "fix_audio_sdpa": true,
+  "profile": true,
+  "system_prompt": "You are Qwen, a virtual human developed by the Qwen Team, Alibaba Group, capable of perceiving auditory and visual inputs, as well as generating text and speech."
+}

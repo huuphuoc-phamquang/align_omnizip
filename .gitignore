@@ -1,7 +1,17 @@
+# results and run artifacts stay on the server
 results*
+dump/
+logs/
+*.log
+*_out.ipynb
+*.pt
+*.safetensors
+# local environment
 YOUR_HF_HOME
+.env
+# caches
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
 .DS_Store*
-*pyc
-# Kaggle evaluation: result archives and caches stay local
 kaggle_eval/*.zip
-kaggle_eval/__pycache__/

@@ -299,6 +299,156 @@ def av_align_select(video_feature, audio_feature, num_tokens_per_frame, merging_
     return mask
 
 
+def frame_scores(aligner, aud, frames, random_scores):
+    """AV_Aligner token scores [T, P], or uniform noise (seeded by the run's torch seed) for the ablation that
+    checks whether the audio guidance matters at all."""
+    import torch
+    if random_scores:
+        return torch.rand(frames.shape[:2], device=frames.device)
+    return aligner.token_scores(aud, frames).float()
+
+
+def av_temporal_select(video_feature, audio_feature, num_tokens_per_frame, merging_ratio, aligner, pool_factor,
+                       random_scores=False):
+    """AV_Aligner top-k, but in frame t>0 only among the pool_factor*k tokens least similar to the same position in
+    frame t-1 (ISTM's temporal rule). pool_factor = 1: that rule alone; >= P/k: plain AV_Aligner top-k."""
+    import torch
+    P = num_tokens_per_frame
+    T = video_feature.shape[0] // P
+    mask = torch.zeros(video_feature.shape[0], dtype=torch.bool, device=video_feature.device)
+    k = int(P * (1.0 - merging_ratio))
+    if T == 0 or k >= P:
+        mask[: T * P] = True
+        return mask
+    frames = video_feature[: T * P].reshape(T, P, -1)
+    aud = audio_feature.to(frames.dtype).unsqueeze(0).expand(T, -1, -1)
+    with torch.no_grad():
+        scores = frame_scores(aligner, aud, frames, random_scores)  # [T, P]
+        m = min(P, max(k, round(pool_factor * k)))
+        if T > 1 and m < P:
+            x = torch.nn.functional.normalize(frames.float(), dim=-1)
+            sim = (x[1:] * x[:-1]).sum(-1)  # [T-1, P]: cos with the same position one frame earlier
+            pool = sim.topk(m, dim=1, largest=False).indices
+            scores[1:] += torch.full_like(sim, float("-inf")).scatter(1, pool, 0.0)
+        keep = scores.topk(k, dim=1).indices
+    mask[(keep + torch.arange(T, device=mask.device)[:, None] * P).reshape(-1)] = True
+    return mask
+
+
+def cluster_quota_topk(scores, labels, k, K):
+    """Per row: split k over clusters in proportion to each cluster's eligible (finite-score) tokens, largest
+    remainder rounding, then keep each cluster's top-scored tokens. scores [T, P] (-inf = not eligible), labels [T, P]
+    -> kept indices [T, k]. Needs >= k eligible tokens per row."""
+    import torch
+    F = torch.nn.functional
+    order = scores.argsort(dim=1, descending=True)                       # ineligible (-inf) tokens sort last
+    lab = labels.gather(1, order)
+    elig = scores.gather(1, order) > float("-inf")
+    oh = F.one_hot(lab, K)                                               # [T, P, K]
+    rank = (oh.cumsum(1) * oh).sum(-1) - 1                               # rank of each token inside its cluster
+    n = (oh * elig[..., None]).sum(1).float()                            # [T, K] eligible tokens per cluster
+    exact = k * n / n.sum(1, keepdim=True)
+    q = exact.floor()
+    rem = k - q.sum(1, keepdim=True)
+    q = q + ((exact - q).argsort(1, descending=True).argsort(1) < rem).float()
+    keep = elig & (rank < q.gather(1, lab).long())
+    return order[keep].reshape(scores.shape[0], k)
+
+
+def av_temporal_cluster_select(video_feature, audio_feature, num_tokens_per_frame, merging_ratio, aligner,
+                               pool_factor, num_clusters, random_scores=False):
+    """av_temporal_select, but the per-frame top-k is split over num_clusters soft k-means clusters of the frame
+    (quota by cluster size), so the kept tokens cover every region instead of piling on the best-matching one."""
+    import torch
+    from omnizip.av_malign import SoftKMeansClustering
+    P = num_tokens_per_frame
+    T = video_feature.shape[0] // P
+    mask = torch.zeros(video_feature.shape[0], dtype=torch.bool, device=video_feature.device)
+    k = int(P * (1.0 - merging_ratio))
+    if T == 0 or k >= P:
+        mask[: T * P] = True
+        return mask
+    frames = video_feature[: T * P].reshape(T, P, -1)
+    aud = audio_feature.to(frames.dtype).unsqueeze(0).expand(T, -1, -1)
+    with torch.no_grad():
+        scores = frame_scores(aligner, aud, frames, random_scores)  # [T, P]
+        m = min(P, max(k, round(pool_factor * k)))
+        if T > 1 and m < P:
+            x = torch.nn.functional.normalize(frames.float(), dim=-1)
+            sim = (x[1:] * x[:-1]).sum(-1)
+            pool = sim.topk(m, dim=1, largest=False).indices
+            scores[1:] += torch.full_like(sim, float("-inf")).scatter(1, pool, 0.0)
+        K = min(num_clusters, P)
+        labels = SoftKMeansClustering(K)(frames)[1].argmax(-1)  # [T, P]
+        keep = cluster_quota_topk(scores, labels, k, K)
+    mask[(keep + torch.arange(T, device=mask.device)[:, None] * P).reshape(-1)] = True
+    return mask
+
+
+def gcs_gate(frames, audio_feature, s, tau, slope, hist, window=3, temp=0.1):
+    """Gate g in [0, 1] for one group: sigmoid((sync - tau) / slope) * (1 - normalized entropy of the AV map).
+    sync = CKA(V, A) minus its mean over time-rolled A: with few frames in a 3584-d space raw CKA is ~1 even for
+    unrelated audio, so only the excess over misaligned audio says audio and video move together.
+    V: frame-mean video, A: the group's audio split into T equal time chunks (chunk means), stacked over this group and
+    the previous window-1 groups of the sample (hist, mutated): one OmniZip group is a 2 s chunk, only ~2 frames.
+    s: min-max scores [T, P]."""
+    import torch
+    T, P = s.shape
+    if audio_feature.shape[0] >= T:
+        # shortcut: audio split evenly over the group's frames, assumes kept audio tokens are spread evenly in time
+        hist.append((frames.float().mean(1), torch.stack([c.float().mean(0) for c in audio_feature.tensor_split(T)])))
+    del hist[:-window]
+    if sum(v.shape[0] for v, _ in hist) < 3:
+        return 0.0
+    V = torch.cat([v for v, _ in hist]); A = torch.cat([a for _, a in hist])
+    KV = (lambda X: X @ X.T)(V - V.mean(0))  # sample-space Gram: CKA = <KV, KA> / (|KV| |KA|)
+    cka = lambda A_: (lambda X: (KV * (X @ X.T)).sum() / (KV.norm() * (X @ X.T).norm()).clamp_min(1e-12))(A_ - A_.mean(0))
+    sync = cka(A) - torch.stack([cka(A.roll(r, 0)) for r in range(1, V.shape[0])]).mean()
+    p = (s / temp).softmax(1)
+    h = (-(p * p.clamp_min(1e-12).log()).sum(1) / torch.log(torch.tensor(float(P)))).mean()
+    return float(torch.sigmoid((sync - tau) / slope) * (1 - h))
+
+
+def gcs_select(video_feature, audio_feature, num_tokens_per_frame, merging_ratio, aligner, pool_factor,
+               num_clusters, gate="auto", tau=0.2, slope=0.05, prior="random", hist=None):
+    """Gated Complement Selection: av_temporal_cluster's pool + cluster quota, ranked inside each cluster by
+    -g * AV score + (1 - g) * u. g = 0 ignores audio (u alone), g = 1 keeps the patches audio explains least.
+    gate: "auto" (gcs_gate) or a fixed number. prior u: "random" or "grid" (golden-ratio order, evenly spread).
+    hist: per-sample list carried across groups for the gate window. Returns (mask, g)."""
+    import torch
+    from omnizip.av_malign import SoftKMeansClustering
+    P = num_tokens_per_frame
+    T = video_feature.shape[0] // P
+    mask = torch.zeros(video_feature.shape[0], dtype=torch.bool, device=video_feature.device)
+    k = int(P * (1.0 - merging_ratio))
+    if T == 0 or k >= P:
+        mask[: T * P] = True
+        return mask, 0.0
+    frames = video_feature[: T * P].reshape(T, P, -1)
+    with torch.no_grad():
+        u = (torch.rand(T, P, device=frames.device) if prior == "random" else
+             (1 - (torch.arange(P, device=frames.device) * 0.6180339887) % 1).expand(T, P))
+        g = 0.0 if gate != "auto" and float(gate) == 0 else None
+        if g is None:  # AV scores only when audio can matter, so gate 0 costs nothing extra
+            aud = audio_feature.to(frames.dtype).unsqueeze(0).expand(T, -1, -1)
+            s = aligner.token_scores(aud, frames).float()
+            lo, hi = s.amin(1, keepdim=True), s.amax(1, keepdim=True)
+            s = (s - lo) / (hi - lo).clamp_min(1e-6)
+            g = gcs_gate(frames, audio_feature, s, tau, slope, [] if hist is None else hist) if gate == "auto" else float(gate)
+        scores = (1 - g) * u + (-g * s if g else 0)
+        m = min(P, max(k, round(pool_factor * k)))
+        if T > 1 and m < P:
+            x = torch.nn.functional.normalize(frames.float(), dim=-1)
+            sim = (x[1:] * x[:-1]).sum(-1)
+            pool = sim.topk(m, dim=1, largest=False).indices
+            scores[1:] += torch.full_like(sim, float("-inf")).scatter(1, pool, 0.0)
+        K = min(num_clusters, P)
+        labels = SoftKMeansClustering(K)(frames)[1].argmax(-1)
+        keep = cluster_quota_topk(scores, labels, k, K)
+    mask[(keep + torch.arange(T, device=mask.device)[:, None] * P).reshape(-1)] = True
+    return mask, g
+
+
 def save_viz(results_dir, method, video, frames, grid_thw, video_keep, n_show=4):
     """4 frames + the kept-video-token mask (t, h/2, w/2), for the notebook's overlay plot."""
     import numpy as np
@@ -345,7 +495,7 @@ def run_worker(cfg, shard, num_shards, methods):
     viz_videos = set(cfg.get("viz_videos") or [])
     os.makedirs(cfg["results_dir"], exist_ok=True)
     processor = Qwen2_5OmniProcessor.from_pretrained(cfg["model_id"])
-    dtype = getattr(torch, cfg["dtype"])
+    dtype = "auto" if cfg["dtype"] == "auto" else getattr(torch, cfg["dtype"])  # "auto" = checkpoint dtype, as the original repo
 
     for method in methods:
         mcfg = cfg["methods"][method]
@@ -359,13 +509,14 @@ def run_worker(cfg, shard, num_shards, methods):
             from omnizip.modeling_qwen2_5_omni import Qwen2_5OmniForConditionalGeneration
         else:
             from transformers import Qwen2_5OmniForConditionalGeneration
-        model = Qwen2_5OmniForConditionalGeneration.from_pretrained(
-            cfg["model_id"], torch_dtype=dtype, device_map="cuda:0", attn_implementation=cfg["attn_implementation"],
+        model = Qwen2_5OmniForConditionalGeneration.from_pretrained(  # a method may set its own model_id (3B / 7B in one run)
+            mcfg.get("model_id", cfg["model_id"]), torch_dtype=dtype, device_map="cuda:0", attn_implementation=cfg["attn_implementation"],
         )
-        model.disable_talker()  # text answers only; frees the talker/token2wav weights
+        if not cfg.get("keep_talker"):  # the original repo keeps the talker loaded
+            model.disable_talker()  # text answers only; frees the talker/token2wav weights
         model.eval()
         model.thinker.omnizip_config = (
-            {k: mcfg[k] for k in ("rho_audio", "rho_video", "g", "contextual_ratio")}
+            {k: mcfg[k] for k in ("rho_audio", "rho_video", "g", "contextual_ratio", "aligner_layer") if k in mcfg}
             if mcfg["wrapper"] == "omnizip" else None
         )
 
@@ -417,7 +568,25 @@ def run_worker(cfg, shard, num_shards, methods):
                 last["n_mmr_groups"] = last.get("n_mmr_groups", 0) + 1
                 return av_align_select(video_feature, audio_feature, num_tokens_per_frame, merging_ratio, aligner,
                                        mmr_lambda=mcfg.get("mmr_lambda", 0.5))
-            oc.omnizip_av_align = {"istm": istm_only, "av_aligner_mmr": av_align_mmr}.get(
+            def av_temporal(video_feature, audio_feature, num_tokens_per_frame, merging_ratio, aligner):
+                return av_temporal_select(video_feature, audio_feature, num_tokens_per_frame, merging_ratio, aligner,
+                                          pool_factor=mcfg.get("pool_factor", 2.0),
+                                          random_scores=mcfg.get("scores") == "random")
+            def av_temporal_cluster(video_feature, audio_feature, num_tokens_per_frame, merging_ratio, aligner):
+                return av_temporal_cluster_select(video_feature, audio_feature, num_tokens_per_frame, merging_ratio,
+                                                  aligner, pool_factor=mcfg.get("pool_factor", 1.5),
+                                                  num_clusters=mcfg.get("quota_clusters", 5),
+                                                  random_scores=mcfg.get("scores") == "random")
+            def gcs(video_feature, audio_feature, num_tokens_per_frame, merging_ratio, aligner):
+                mask, g = gcs_select(video_feature, audio_feature, num_tokens_per_frame, merging_ratio, aligner,
+                                     pool_factor=mcfg.get("pool_factor", 1.5),
+                                     num_clusters=mcfg.get("quota_clusters", 10), gate=mcfg.get("gate", "auto"),
+                                     tau=mcfg.get("tau", 0.2), slope=mcfg.get("slope", 0.05),
+                                     prior=mcfg.get("prior", "random"), hist=last.setdefault("gcs_hist", []))
+                last.setdefault("gcs_g", []).append(round(g, 4))  # per-group gate, to check it actually varies
+                return mask
+            oc.omnizip_av_align = {"istm": istm_only, "av_aligner_mmr": av_align_mmr, "av_temporal": av_temporal,
+                                   "av_temporal_cluster": av_temporal_cluster, "gcs": gcs}.get(
                 mcfg.get("video_compressor"), orig_align)
 
         out_path = result_path(cfg["results_dir"], cfg["run_tag"], method, shard)
@@ -425,13 +594,16 @@ def run_worker(cfg, shard, num_shards, methods):
             for n_done, (idx, s) in enumerate(todo, 1):
                 last.clear()
                 last["viz"] = s["video"] in viz_videos
+                if mcfg["wrapper"] == "omnizip":  # tells omnizip_core where to save this sample's kept-token mask
+                    oc.DUMP = (cfg["dump_dir"], method, qid(s), s["video"]) if cfg.get("dump_dir") else None
                 if timer:
                     timer.reset()
                 rec = {"run_tag": cfg["run_tag"], "method": method, "idx": idx, "qid": qid(s), "video": s["video"],
-                       "problem_type": s["problem_type"], "answer": s["answer"], "error": None}
+                       "problem_type": s.get("problem_type"), "answer": s.get("answer"), "error": None}
                 video_path = os.path.join(cfg["video_dir"], s["video"])
+                mcq = "candidates" in s  # no candidates = open-ended (captioning): the question is the prompt, not scored here
                 prompt = (f"{s['question']}\nOptions:\n" + "\n".join(s["candidates"]) +
-                          "\nAnswer with the option's letter from the given choices directly.")
+                          "\nAnswer with the option's letter from the given choices directly.") if mcq else s["question"]
                 conversation = [
                     {"role": "system", "content": [{"type": "text", "text": cfg["system_prompt"]}]},
                     {"role": "user", "content": [
@@ -470,13 +642,13 @@ def run_worker(cfg, shard, num_shards, methods):
                     t2 = time.time()
                     resp = processor.batch_decode(out_ids[:, ids.shape[1]:], skip_special_tokens=True,
                                                   clean_up_tokenization_spaces=False)[0].strip()
-                    pred = extract_answer(resp)
+                    pred = extract_answer(resp) if mcq else None
                     kept_a = last.get("kept_audio", n_audio); kept_v = last.get("kept_video", n_video)
                     rec.update(
-                        pred=pred, correct=pred == s["answer"], response=resp, kept_audio=kept_a, kept_video=kept_v,
+                        pred=pred, correct=pred == s["answer"] if mcq else None, response=resp, kept_audio=kept_a, kept_video=kept_v,
                         retained_av_ratio=(kept_a + kept_v) / max(n_audio + n_video, 1),
                         n_audio_scores=last.get("n_audio_scores"), n_istm_groups=last.get("n_istm_groups"),
-                        n_mmr_groups=last.get("n_mmr_groups"),
+                        n_mmr_groups=last.get("n_mmr_groups"), gcs_g=last.get("gcs_g"),
                         n_new_tokens=int(out_ids.shape[1] - ids.shape[1]),
                         prep_seconds=t1 - t0, gen_seconds=t2 - t1,
                         peak_mem_gb=max(torch.cuda.max_memory_allocated() / 2**30, timer.peak_gb if timer else 0),

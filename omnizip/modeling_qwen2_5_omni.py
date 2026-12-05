@@ -2582,7 +2582,7 @@ class Qwen2_5OmniThinkerForConditionalGeneration(Qwen2_5OmniPreTrainedModelForCo
                 merging_ratio_v=omnizip_config["rho_video"],
                 contextual_ratio=omnizip_config["contextual_ratio"],
                 g=omnizip_config["g"],
-                attn_layer=self.model.layers[0],
+                attn_layer=self.model.layers[omnizip_config.get("aligner_layer", 0)],
             )
 
             inputs_embeds = inputs_embeds[:, global_mask, :]

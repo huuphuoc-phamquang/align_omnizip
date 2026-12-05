@@ -1,0 +1,19 @@
+{
+  "model_id": "Qwen/Qwen2.5-Omni-7B",
+  "code_root": "/mnt/hdd2/trung/projects/new_users/Phuoc/align_omnizip",
+  "data_json": "/mnt/hdd2/trung/projects/new_users/Phuoc/Omnizip_worldsense/worldsense_500.json",
+  "video_dir": "/mnt/hdd2/trung/projects/new_users/Nghia/data/worldsense/ws_500/videos",
+  "results_dir": "/mnt/hdd2/trung/projects/new_users/Phuoc/align_omnizip/results/ws_500_omni3b",
+  "result_roots": ["/mnt/hdd2/trung/projects/new_users/Phuoc/align_omnizip/results/ws_500_omni3b"],
+  "run_tag": "ws_omni3B_f128_px128_all",
+  "mini_test_num": null,
+  "methods": {
+    "full": {"wrapper": "none"},
+    "omnizip_r45": {"wrapper": "omnizip", "video_compressor": "av_aligner", "rho_audio": 0.3, "rho_video": 0.6, "g": 3, "contextual_ratio": 0.05},
+    "omnizip_istm": {"wrapper": "omnizip", "video_compressor": "istm", "rho_audio": 0.3, "rho_video": 0.6, "g": 3, "contextual_ratio": 0.05}
+  },
+  "max_frames": 128, "fps": 2.0, "video_max_pixels": 100352, "max_new_tokens": 100,
+  "dtype": "float16", "attn_implementation": "sdpa", "seed": 0, "video_reader": "decord",
+  "fix_lm_head": true, "fix_audio_sdpa": true, "profile": true,
+  "system_prompt": "You are Qwen, a virtual human developed by the Qwen Team, Alibaba Group, capable of perceiving auditory and visual inputs, as well as generating text and speech. Please analyze the video carefully and select the most appropriate answer from the given options."
+}
